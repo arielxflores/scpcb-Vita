@@ -1,0 +1,564 @@
+#include "menu.h"
+#include "achv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "game.h"
+#include "save.h"
+
+char menu_new_seed[32];
+char menu_new_name[32];
+int menu_new_intro = 1;
+int menu_new_difficulty = 0;
+char menu_load_name[64];
+
+static int g_screen = SCREEN_TITLE, g_prev_screen = SCREEN_TITLE;
+static int g_sel;
+static float g_time, g_flicker;
+static SaveInfo g_saves[64];
+static int g_nsaves, g_confirm_delete = -1;
+static int g_seed_cursor;
+static const char *const g_diff_names[3] = { "Safe", "Euclid", "Keter" };
+
+/* ---------------------------------------------------------------- config */
+
+void config_load(void)
+{
+    char path[600], line[256];
+    int fpsmode = -1;
+    FILE *f = fopen(user_path(path, sizeof(path), "config.txt"), "r");
+    if (!f) return;
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '='), *nl;
+        if (!eq) continue;
+        *eq++ = 0;
+        nl = strpbrk(eq, "\r\n");
+        if (nl) *nl = 0;
+        if (!strcmp(line, "music")) G.set.music_vol = clampf((float)atof(eq), 0, 1);
+        else if (!strcmp(line, "sound")) G.set.sfx_vol = clampf((float)atof(eq), 0, 1);
+        else if (!strcmp(line, "sensitivity")) G.set.sensitivity = clampf((float)atof(eq), 0, 1);
+        else if (!strcmp(line, "invert")) G.set.invert_y = atoi(eq) ? 1 : 0;
+        else if (!strcmp(line, "hud")) G.set.hud = atoi(eq) ? 1 : 0;
+        else if (!strcmp(line, "intro")) menu_new_intro = atoi(eq) ? 1 : 0;
+        else if (!strcmp(line, "fps")) G.set.show_fps = atoi(eq) ? 1 : 0;
+        else if (!strcmp(line, "bright")) G.set.bright = clampi(atoi(eq), 0, 2);
+        else if (!strcmp(line, "blur")) G.set.blur = atoi(eq) ? 1 : 0;
+        else if (!strcmp(line, "dynres")) G.set.dynres = atoi(eq) ? 1 : 0;
+        else if (!strcmp(line, "aa")) G.set.aa = clampi(atoi(eq), 0, 2);
+        else if (!strcmp(line, "fps30")) G.set.fps30 = atoi(eq) == 1 ? 1 : 2;   /* (0 of older builds: Auto) */
+        else if (!strcmp(line, "fpsmode")) fpsmode = clampi(atoi(eq), 0, 2);
+        else if (!strcmp(line, "viewdist")) G.set.viewdist = atoi(eq) ? 1 : 0;
+    }
+    fclose(f);
+    audio_set_volumes(G.set.sfx_vol, G.set.music_vol);
+    if (fpsmode >= 0) G.set.fps30 = fpsmode;          /* (0 60, 1 30, 2 Auto; fps30= of older builds when absent) */
+    plat_set_fps_cap(G.set.fps30 == 1);
+}
+
+void config_save(void)
+{
+    char path[600];
+    FILE *f = fopen(user_path(path, sizeof(path), "config.txt"), "w");
+    if (!f) return;
+    fprintf(f, "music=%.2f\nsound=%.2f\nsensitivity=%.2f\ninvert=%d\nhud=%d\nintro=%d\nfps=%d\nbright=%d\nblur=%d\ndynres=%d\naa=%d\nfpsmode=%d\nviewdist=%d\n",
+            G.set.music_vol, G.set.sfx_vol, G.set.sensitivity, G.set.invert_y, G.set.hud, menu_new_intro, G.set.show_fps, G.set.bright,
+            G.set.blur, G.set.dynres, G.set.aa, G.set.fps30, G.set.viewdist);
+    fclose(f);
+}
+
+/* ---------------------------------------------------------------- loading screens */
+
+typedef struct {
+    char title[64], image[48];
+    char text[4][400];
+    int ntext;
+    int align_x, align_y;        /* 0 left/top, 1 centre, 2 right/bottom */
+    int nobg;
+} LoadScreen;
+
+static LoadScreen *g_ls;
+static int g_nls, g_cur_ls = -1, g_ls_text;
+
+static void ls_load(void)
+{
+    char path[600], *buf, *p;
+    size_t size;
+    buf = (char *)file_read_all(data_path(path, sizeof(path), "loadingscreens/loadingscreens.ini"), &size);
+    if (!buf) return;
+    g_ls = (LoadScreen *)calloc(64, sizeof(LoadScreen));
+    p = buf;
+    while (p && *p) {
+        char *nl = strchr(p, '\n'), *eq;
+        if (nl) *nl = 0;
+        if (*p == '[' && g_nls < 64) {
+            char *e = strchr(p, ']');
+            if (e) *e = 0;
+            str_copy(g_ls[g_nls].title, p + 1, sizeof(g_ls[0].title));
+            g_ls[g_nls].align_x = g_ls[g_nls].align_y = 1;
+            g_nls++;
+        } else if (g_nls > 0 && (eq = strchr(p, '='))) {
+            LoadScreen *l = &g_ls[g_nls - 1];
+            char *k = p, *v = eq + 1, *ke = eq;
+            while (ke > k && ke[-1] == ' ') ke--;
+            *ke = 0;
+            while (*v == ' ') v++;
+            {
+                char *ve = v + strlen(v);
+                while (ve > v && (ve[-1] == '\r' || ve[-1] == ' ')) *--ve = 0;
+            }
+            if (!strcmp(k, "image path")) str_copy(l->image, v, sizeof(l->image));
+            else if (!strncmp(k, "text", 4) && l->ntext < 4) str_copy(l->text[l->ntext++], v, sizeof(l->text[0]));
+            else if (!strcmp(k, "align x")) l->align_x = !strcmp(v, "left") ? 0 : (!strcmp(v, "right") ? 2 : 1);
+            else if (!strcmp(k, "align y")) l->align_y = !strcmp(v, "top") ? 0 : (!strcmp(v, "bottom") ? 2 : 1);
+            else if (!strcmp(k, "disablebackground")) l->nobg = !strcmp(v, "true");
+        }
+        p = nl ? nl + 1 : NULL;
+    }
+    free(buf);
+    plat_log("menu: %d loading screens", g_nls);
+}
+
+void loading_pick(void)
+{
+    if (!g_ls) ls_load();
+    if (!g_nls) return;
+    g_cur_ls = (int)(plat_time() * 1000.0) % g_nls;
+    g_ls_text = g_ls[g_cur_ls].ntext ? (int)(plat_time() * 777.0) % g_ls[g_cur_ls].ntext : 0;
+}
+
+void loading_draw(int percent)
+{
+    char buf[64];
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    ui_begin();
+    if (g_cur_ls >= 0 && g_cur_ls < g_nls) {
+        const LoadScreen *l = &g_ls[g_cur_ls];
+        char rel[96];
+        const Tex *img;
+        float w, h, x, y;
+        if (!l->nobg) ui_image(img_get("loadingscreens/loadingback.jpg", TEXF_NOMIP | TEXF_CLAMP), 0, 0, 960, 544, COL_WHITE);
+        snprintf(rel, sizeof(rel), "loadingscreens/%s", l->image);
+        str_lower(rel + 15);
+        img = img_get(rel, TEXF_NOMIP | TEXF_CLAMP);
+        w = (float)img->w * 0.75f;
+        h = (float)img->h * 0.75f;
+        if (h > 400) { w *= 400 / h; h = 400; }
+        x = l->align_x == 0 ? 0 : (l->align_x == 2 ? 960 - w : (960 - w) / 2);
+        y = l->align_y == 0 ? 0 : (l->align_y == 2 ? 544 - h : (544 - h) / 2);
+        ui_image(img, x, y, w, h, COL_WHITE);
+        text_draw(FONT_BIG, 480, 30, l->title, COL_WHITE, 1);
+        if (l->ntext) text_draw_wrap(FONT_SMALL, 160, 380, 640, l->text[g_ls_text], COL_WHITE, 2);
+    }
+    snprintf(buf, sizeof(buf), "LOADING - %d %%", percent);
+    text_draw(FONT_MED, 480, 500, buf, COL_WHITE, 1);
+    ui_end();
+}
+
+/* ---------------------------------------------------------------- widgets */
+
+/* the touch screen: a finger that went down this frame inside the box */
+static int tapped(float x, float y, float w, float h)
+{
+    return G.in.touch_down && G.in.ntouch > 0 && G.in.tx[0] >= x && G.in.tx[0] < x + w && G.in.ty[0] >= y && G.in.ty[0] < y + h;
+}
+
+/* returns 1 when it is tapped */
+static int button(float x, float y, float w, float h, const char *text, int selected)
+{
+    static const Tex *white, *black;
+    if (!white) {
+        white = img_get("gfx/menu/menuwhite.jpg", TEXF_CLAMP);
+        black = img_get("gfx/menu/menublack.jpg", TEXF_CLAMP);
+    }
+    ui_image_uv(white, x, y, w, h, 0, 0, w / 256.0f, h / 256.0f, COL_WHITE);
+    ui_image_uv(black, x + 3, y + 3, w - 6, h - 6, 0, 0, (w - 6) / 256.0f, (h - 6) / 256.0f, selected ? col4(90, 90, 90, 255) : COL_WHITE);
+    text_draw(FONT_MED, x + w / 2, y + h / 2 - 11, text, selected ? col4(255, 255, 255, 255) : col4(200, 200, 200, 255), 1);
+    return tapped(x, y, w, h);
+}
+
+/* a "Back" button for the touch screen (Circle does the same) */
+static int back_button(float x, float y) { return button(x, y, 110, 36, "Back", 0); }
+
+/* "<" and ">" around an option's value: -1 / 1 when one is tapped */
+static int arrows(float x0, float x1, float y, int selected)
+{
+    Col c = selected ? COL_WHITE : col4(110, 110, 110, 255);
+    text_draw(FONT_MED, x0, y, "<", c, 1);
+    text_draw(FONT_MED, x1, y, ">", c, 1);
+    if (tapped(x0 - 24, y - 8, 48, 40)) return -1;
+    if (tapped(x1 - 24, y - 8, 48, 40)) return 1;
+    return 0;
+}
+
+static void hint(const char *t) { text_draw(FONT_SMALL, 480, 518, t, col4(170, 170, 170, 255), 1); }
+
+static int nav(int n)
+{
+    unsigned p = G.in.pressed;
+    static float rep;
+    float ly = G.in.ly;
+    if (p & BTN_UP) g_sel = (g_sel + n - 1) % n;
+    if (p & BTN_DOWN) g_sel = (g_sel + 1) % n;
+    if (fabsf(ly) > 0.6f) {
+        rep -= G.dt;
+        if (rep <= 0) { g_sel = (g_sel + n + (ly > 0 ? 1 : -1)) % n; rep = 0.22f; }
+    } else
+        rep = 0;
+    /* touch: buttons are 52 px tall from y = 170 */
+    return (p & BTN_CROSS) != 0;
+}
+
+static int lr(void)
+{
+    unsigned p = G.in.pressed;
+    if (p & BTN_LEFT) return -1;
+    if (p & BTN_RIGHT) return 1;
+    return 0;
+}
+
+static void background(void)
+{
+    static const Tex *back, *b173, *text;
+    if (!back) {
+        back = img_get("gfx/menu/back.jpg", TEXF_CLAMP | TEXF_NOMIP);
+        b173 = img_get("gfx/menu/173back.jpg", TEXF_CLAMP | TEXF_NOMIP);
+        text = img_get("gfx/menu/scptext.jpg", TEXF_CLAMP | TEXF_NOMIP);
+    }
+    ui_image(back, 0, 0, 960, 544, COL_WHITE);
+    g_flicker -= G.dt;
+    if (g_flicker < 0) g_flicker = Rnd(0.05f, 3.0f);
+    ui_blend_add(1);
+    if (g_flicker > 0.12f) ui_image(b173, 960 - (float)b173->w * 0.8f, 544 - (float)b173->h * 0.8f, (float)b173->w * 0.8f,
+                                    (float)b173->h * 0.8f, COL_WHITE);
+    ui_image(text, 40, 30, (float)text->w * 0.75f, (float)text->h * 0.75f, COL_WHITE);
+    ui_blend_add(0);
+}
+
+/* ---------------------------------------------------------------- screens */
+
+void menu_init(void)
+{
+    loading_pick();
+    map_random_seed(menu_new_seed, 10);
+    str_copy(menu_new_name, "untitled", sizeof(menu_new_name));
+}
+
+void menu_open(int screen)
+{
+    g_prev_screen = g_screen;
+    g_screen = screen;
+    g_sel = 0;
+    g_confirm_delete = -1;
+    if (screen == SCREEN_LOAD) g_nsaves = save_list(g_saves, 64);
+    if (screen == SCREEN_NEW) { map_random_seed(menu_new_seed, 10); g_seed_cursor = 0; }
+}
+
+int menu_screen(void) { return g_screen; }
+
+static int title_screen(void)
+{
+    static const char *const items[4] = { "NEW GAME", "LOAD GAME", "OPTIONS", "QUIT" };
+    int i, act = MENU_NONE;
+    int tap = 0;
+    background();
+    for (i = 0; i < 4; i++)
+        if (button(60, 190 + (float)i * 62, 330, 50, items[i], g_sel == i)) { g_sel = i; tap = 1; }
+    if (nav(4) || tap) {
+        if (g_sel == 0) menu_open(SCREEN_NEW);
+        else if (g_sel == 1) menu_open(SCREEN_LOAD);
+        else if (g_sel == 2) menu_open(SCREEN_OPTIONS);
+        else act = MENU_EXIT_APP;
+    }
+    text_draw(FONT_SMALL, 950, 520, "v1.3.11 - PS Vita " SCP_VERSION " (build " SCP_BUILD_STR ")", col4(150, 150, 150, 255), 2);
+    hint("X select   (or tap)");
+    return act;
+}
+
+static int new_screen(void)
+{
+    int i, d = lr();
+    char buf[96];
+    static const char chars[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    background();
+    ui_rect(40, 160, 880, 340, col4(0, 0, 0, 200));
+    ui_frame(40, 160, 880, 340, 2, COL_WHITE);
+    text_draw(FONT_BIG, 480, 172, "NEW GAME", COL_WHITE, 1);
+    /* seed: cursor with left/right, characters with the stick, triangle randomises */
+    /* touch: a row selects it; Intro and Difficulty change on a tap; "Random" gives a new seed */
+    if (tapped(60, 230, 560, 40)) g_sel = 0;
+    if (tapped(60, 280, 800, 40)) { g_sel = 1; d = 1; }
+    if (tapped(60, 330, 800, 40)) { g_sel = 2; d = 1; }
+    if (button(640, 228, 150, 40, "Random", 0)) { g_sel = 0; map_random_seed(menu_new_seed, 10); g_seed_cursor = 0; }
+    snprintf(buf, sizeof(buf), "Map seed:  %s", menu_new_seed);
+    text_draw(FONT_MED, 80, 240, buf, g_sel == 0 ? COL_WHITE : col4(160, 160, 160, 255), 0);
+    if (g_sel == 0) {
+        float cx = 80 + text_width(FONT_MED, "Map seed:  ") + text_width(FONT_MED, "M") * (float)g_seed_cursor;
+        ui_rect(cx, 264, text_width(FONT_MED, "M"), 2, COL_WHITE);
+        if (d) g_seed_cursor = clampi(g_seed_cursor + d, 0, 14);
+        if (G.in.pressed & (BTN_R)) {
+            int len = (int)strlen(menu_new_seed), k;
+            const char *c;
+            while (len <= g_seed_cursor && len < 15) { menu_new_seed[len++] = '0'; menu_new_seed[len] = 0; }
+            c = strchr(chars, menu_new_seed[g_seed_cursor]);
+            k = c ? (int)(c - chars) : 0;
+            menu_new_seed[g_seed_cursor] = chars[(k + 1) % (int)(sizeof(chars) - 1)];
+        }
+        if (G.in.pressed & BTN_L) {
+            int len = (int)strlen(menu_new_seed);
+            if (g_seed_cursor < len && len > 1) { memmove(menu_new_seed + g_seed_cursor, menu_new_seed + g_seed_cursor + 1, (size_t)(len - g_seed_cursor)); }
+        }
+        if (G.in.pressed & BTN_TRIANGLE) map_random_seed(menu_new_seed, 10);
+        if (G.in.text_key >= 32 && G.in.text_key < 127) {
+            int len = (int)strlen(menu_new_seed);
+            if (len < 15) { menu_new_seed[len] = (char)G.in.text_key; menu_new_seed[len + 1] = 0; }
+        } else if (G.in.text_key == 8) {
+            int len = (int)strlen(menu_new_seed);
+            if (len) menu_new_seed[len - 1] = 0;
+        }
+    }
+    snprintf(buf, sizeof(buf), "Enable intro sequence:  %s", menu_new_intro ? "Yes" : "No");
+    text_draw(FONT_MED, 80, 290, buf, g_sel == 1 ? COL_WHITE : col4(160, 160, 160, 255), 0);
+    if (g_sel == 1 && d) menu_new_intro = !menu_new_intro;
+    snprintf(buf, sizeof(buf), "Difficulty:  < %s >", g_diff_names[menu_new_difficulty]);
+    text_draw(FONT_MED, 80, 340, buf, g_sel == 2 ? COL_WHITE : col4(160, 160, 160, 255), 0);
+    if (g_sel == 2 && d) menu_new_difficulty = (menu_new_difficulty + 3 + d) % 3;
+    {
+        static const char *const desc[3] = {
+            "The game can be saved any time. However, as in the case of SCP Objects, a Safe classification does not mean that handling it does not pose a threat.",
+            "In Euclid difficulty, saving is only allowed at specific locations marked by lit up computer screens. Euclid-class objects are inherently unpredictable, so that reliable containment is not always possible.",
+            "Keter means that the game is deleted when you die. Keter-class objects are highly hazardous and difficult to contain." };
+        text_draw_wrap(FONT_SMALL, 80, 380, 800, desc[menu_new_difficulty], col4(180, 180, 180, 255), 2);
+    }
+    {
+        int start = 0;
+        for (i = 0; i < 1; i++) start = button(600, 440, 280, 46, "START", g_sel == 3);
+        if (start) g_sel = 3;
+        nav(4);
+        hint("Up/Down select   Left/Right change   R next character   L delete   Triangle random seed   O back");
+        if ((G.in.pressed & BTN_CIRCLE) || back_button(60, 448)) { menu_open(SCREEN_TITLE); return MENU_NONE; }
+        if (g_sel == 3 && ((G.in.pressed & BTN_CROSS) || start)) {
+            if (!menu_new_seed[0]) map_random_seed(menu_new_seed, 10);
+            config_save();
+            return MENU_NEW_GAME;
+        }
+    }
+    return MENU_NONE;
+}
+
+/* where the load page goes back to: the pause menu it was opened from, or the title */
+static int load_back(void) { return G.w && g_prev_screen == SCREEN_PAUSE ? SCREEN_PAUSE : SCREEN_TITLE; }
+
+static int load_screen(void)
+{
+    int i, first, act = MENU_NONE, load = 0;
+    char buf[160];
+    background();
+    ui_rect(40, 150, 880, 360, col4(0, 0, 0, 210));
+    ui_frame(40, 150, 880, 360, 2, COL_WHITE);
+    text_draw(FONT_BIG, 480, 160, "LOAD GAME", COL_WHITE, 1);
+    if (!g_nsaves) {
+        text_draw(FONT_MED, 480, 300, "No saved games.", COL_WHITE, 1);
+        if ((G.in.pressed & (BTN_CIRCLE | BTN_CROSS)) || back_button(56, 158)) menu_open(load_back());
+        hint("O back");
+        return MENU_NONE;
+    }
+    if (g_confirm_delete >= 0) {
+        int yes, no;
+        snprintf(buf, sizeof(buf), "Delete \"%s\"?  X yes   O no", g_saves[g_confirm_delete].name);
+        text_draw(FONT_MED, 480, 280, buf, COL_WHITE, 1);
+        yes = button(300, 330, 160, 44, "Delete", 0);
+        no = button(500, 330, 160, 44, "Keep", 0);
+        if ((G.in.pressed & BTN_CROSS) || yes) {
+            save_delete(g_saves[g_confirm_delete].name);
+            g_nsaves = save_list(g_saves, 64);
+            g_confirm_delete = -1;
+            g_sel = 0;
+        } else if ((G.in.pressed & BTN_CIRCLE) || no)
+            g_confirm_delete = -1;
+        return MENU_NONE;
+    }
+    nav(g_nsaves);
+    first = g_sel > 5 ? g_sel - 5 : 0;
+    for (i = first; i < g_nsaves && i < first + 6; i++) {
+        const SaveInfo *s = &g_saves[i];
+        int mins = (int)(s->playtime / 60.0f);
+        snprintf(buf, sizeof(buf), "%-16.16s seed %-12.12s %dh %02dm  %s  %s", s->name, s->seed, mins / 60, mins % 60,
+                 g_diff_names[clampi(s->difficulty, 0, 2)], s->date);
+        if (i == g_sel) ui_rect(60, 222 + (float)(i - first) * 44 - 6, 840, 36, col4(80, 80, 80, 200));
+        text_draw(FONT_SMALL, 72, 222 + (float)(i - first) * 44, buf, COL_WHITE, 0);
+        /* touch: a tap on a save loads it */
+        if (tapped(60, 222 + (float)(i - first) * 44 - 6, 840, 40)) { g_sel = i; load = 1; }
+    }
+    if ((G.in.pressed & BTN_CROSS) || load) { str_copy(menu_load_name, g_saves[g_sel].name, sizeof(menu_load_name)); act = MENU_LOAD_GAME; }
+    if ((G.in.pressed & BTN_TRIANGLE) || button(794, 158, 110, 36, "Delete", 0)) g_confirm_delete = g_sel;
+    if (((G.in.pressed & BTN_CIRCLE) || back_button(56, 158)) && act == MENU_NONE) menu_open(load_back());
+    hint("X load   Triangle delete   O back   (or tap a save)");
+    return act;
+}
+
+static int options_screen(int in_game)
+{
+    char buf[96];
+    int d = lr();
+    float y = 190;
+    static const char *const aa_names[3] = { "Off", "2x MSAA", "4x MSAA" };
+    char aa_buf[48];
+    if (!in_game) background();
+    else ui_rect(0, 0, 960, 544, col4(0, 0, 0, 160));
+    ui_rect(140, 140, 680, 376, col4(0, 0, 0, 220));
+    ui_frame(140, 140, 680, 376, 2, COL_WHITE);
+    text_draw(FONT_BIG, 480, 150, "OPTIONS", COL_WHITE, 1);
+    nav(11);
+    /* touch: a row's label selects it, its "<" and ">" change it */
+#define OPT(i, label, fmt, val)                                                                              \
+    text_draw(FONT_MED, 172, y, label, g_sel == i ? COL_WHITE : col4(150, 150, 150, 255), 0);               \
+    snprintf(buf, sizeof(buf), fmt, val);                                                                    \
+    text_draw(FONT_MED, 627, y, buf, g_sel == i ? COL_WHITE : col4(150, 150, 150, 255), 1);                 \
+    {                                                                                                        \
+        int a_ = arrows(450, 800, y, g_sel == i);                                                            \
+        if (tapped(150, y - 4, 280, 29)) g_sel = i;                                                          \
+        if (a_) { g_sel = i; d = a_; }                                                                       \
+    }                                                                                                        \
+    y += 29
+    OPT(0, "Music volume", "%3.0f%%", G.set.music_vol * 100.0f);
+    OPT(1, "Sound volume", "%3.0f%%", G.set.sfx_vol * 100.0f);
+    OPT(2, "Look sensitivity", "%3.0f%%", G.set.sensitivity * 100.0f);
+    OPT(3, "Invert vertical look", "%s", G.set.invert_y ? "Yes" : "No");
+    OPT(4, "Show HUD", "%s", G.set.hud ? "Yes" : "No");
+    OPT(5, "FPS counter", "%s", G.set.show_fps ? "Shown" : "Hidden");
+    OPT(6, "Blur effect", "%s", G.set.blur ? "On" : "Off");
+    OPT(7, "Resolution", "%s", G.set.dynres ? "Adaptive" : "Full");
+    snprintf(aa_buf, sizeof(aa_buf), "%s%s", aa_names[clampi(G.set.aa, 0, 2)], G.set.aa != plat_aa() ? " (restart)" : "");
+    OPT(8, "Anti-aliasing", "%s", aa_buf);
+    OPT(9, "Frame rate limit", "%s", G.set.fps30 == 2 ? "Auto (60 / 30)" : (G.set.fps30 ? "30 FPS" : "60 FPS"));
+    OPT(10, "View distance", "%s", G.set.viewdist ? "As on PC" : "Short");
+#undef OPT
+    if (d) {
+        switch (g_sel) {
+        case 0: G.set.music_vol = clampf(G.set.music_vol + 0.1f * (float)d, 0, 1); break;
+        case 1: G.set.sfx_vol = clampf(G.set.sfx_vol + 0.1f * (float)d, 0, 1); break;
+        case 2: G.set.sensitivity = clampf(G.set.sensitivity + 0.1f * (float)d, 0, 1); break;
+        case 3: G.set.invert_y = !G.set.invert_y; break;
+        case 4: G.set.hud = !G.set.hud; break;
+        case 5: G.set.show_fps = !G.set.show_fps; break;
+        case 6: G.set.blur = !G.set.blur; break;
+        case 7: G.set.dynres = !G.set.dynres; break;
+        case 8: G.set.aa = (G.set.aa + 3 + d) % 3; break;
+        case 9: G.set.fps30 = (G.set.fps30 + 3 + d) % 3; plat_set_fps_cap(G.set.fps30 == 1); break;   /* (Auto: from 60) */
+        case 10: G.set.viewdist = !G.set.viewdist; break;
+        }
+        audio_set_volumes(G.set.sfx_vol, G.set.music_vol);
+    }
+    hint("Left/Right change   O back   (or tap < >)");
+    if ((G.in.pressed & BTN_CIRCLE) || back_button(150, 146)) {
+        config_save();
+        menu_open(in_game ? SCREEN_PAUSE : SCREEN_TITLE);
+    }
+    return MENU_NONE;
+}
+
+static int pause_screen(void)
+{
+    const char *items[6] = { "Resume", "Save Game", "Load Game", "Achievements", "Options", "Quit to Menu" };
+    char buf[160];
+    int i, act = MENU_NONE, tap = 0;
+    static const Tex *bg;
+    /* laid out as the PC game's (DrawMenu): the 600 x 600 panel, its content 132 right and 122 down, the title
+     * 77 above it, here at 0.84 so the six buttons fit the Vita's 544 lines */
+    const float k = 0.84f, px = 480.0f - 300.0f * k, py = 8.0f, x = px + 132.0f * k, y = py + 122.0f * k;
+    if (!bg) bg = img_get("gfx/menu/pausemenu.jpg", TEXF_CLAMP | TEXF_NOMIP);
+    ui_rect(0, 0, 960, 544, col4(0, 0, 0, 120));
+    ui_image(bg, px, py, 600.0f * k, 600.0f * k, COL_WHITE);
+    text_draw(FONT_BIG, x, y - 77.0f * k - text_height(FONT_BIG) * 0.5f, "PAUSED", COL_WHITE, 0);
+    snprintf(buf, sizeof(buf), "Difficulty: %s", g_diff_names[clampi(G.set.difficulty, 0, 2)]);
+    text_draw(FONT_SMALL, x, y, buf, COL_WHITE, 0);
+    snprintf(buf, sizeof(buf), "Save: %s", G.save_name);
+    text_draw(FONT_SMALL, x, y + 17, buf, COL_WHITE, 0);
+    snprintf(buf, sizeof(buf), "Map seed: %s", G.seed);
+    text_draw(FONT_SMALL, x, y + 34, buf, COL_WHITE, 0);
+    if (G.set.difficulty == 2) items[1] = "Save & Quit";       /* (Keter: SAVEONQUIT) */
+    for (i = 0; i < 6; i++)
+        if (button(x, y + 69 + (float)i * 52, 390.0f * k, 44, items[i], g_sel == i)) { g_sel = i; tap = 1; }
+    if (nav(6) || tap) {
+        switch (g_sel) {
+        case 0: act = MENU_RESUME; break;
+        case 1: act = MENU_SAVE; break;
+        case 2: menu_open(SCREEN_LOAD); break;
+        case 3: menu_open(SCREEN_ACHV); break;
+        case 4: menu_open(SCREEN_OPTIONS); break;
+        default: act = MENU_QUIT_TO_TITLE; break;
+        }
+    }
+    if (G.in.pressed & (BTN_CIRCLE | BTN_START)) act = MENU_RESUME;
+    hint("X select   O resume   (or tap)");
+    return act;
+}
+
+/* the pause menu's achievements: all 37 icons at once (the game pages 12 at a time), the selected one's
+ * name and description below */
+static int achv_screen(void)
+{
+    static const Tex *bg;
+    char buf[64];
+    int i, cols = 10;
+    unsigned p = G.in.pressed;
+    if (!bg) bg = img_get("gfx/menu/pausemenu.jpg", TEXF_CLAMP | TEXF_NOMIP);
+    ui_rect(0, 0, 960, 544, col4(0, 0, 0, 170));
+    text_draw(FONT_BIG, 480, 60, "ACHIEVEMENTS", COL_WHITE, 1);
+    snprintf(buf, sizeof(buf), "%d / %d unlocked", achv_count(), ACHV_COUNT);
+    text_draw(FONT_SMALL, 480, 112, buf, col4(200, 200, 200, 255), 1);
+    if (p & BTN_LEFT) g_sel = (g_sel + ACHV_COUNT - 1) % ACHV_COUNT;
+    if (p & BTN_RIGHT) g_sel = (g_sel + 1) % ACHV_COUNT;
+    if (p & BTN_UP) g_sel = g_sel - cols >= 0 ? g_sel - cols : g_sel;
+    if (p & BTN_DOWN) g_sel = g_sel + cols < ACHV_COUNT ? g_sel + cols : g_sel;
+    for (i = 0; i < ACHV_COUNT; i++) {
+        float x = 480.0f - (float)cols * 76.0f / 2.0f + 6.0f + (float)(i % cols) * 76.0f, y = 146.0f + (float)(i / cols) * 76.0f;
+        achv_icon(i, x, y, 64);
+        if (tapped(x - 6, y - 6, 76, 76)) g_sel = i;
+        if (i == g_sel) ui_frame(x - 4, y - 4, 72, 72, 3, col4(255, 255, 255, 255));
+    }
+    text_draw(FONT_MED, 480, 456, achv_name(g_sel), achv_has(g_sel) ? COL_WHITE : col4(130, 130, 130, 255), 1);
+    text_draw(FONT_SMALL, 480, 486, achv_desc(g_sel), achv_has(g_sel) ? col4(200, 200, 200, 255) : col4(110, 110, 110, 255), 1);
+    if ((p & (BTN_CIRCLE | BTN_CROSS)) || back_button(40, 40)) { menu_open(SCREEN_PAUSE); g_sel = 3; }
+    hint("D-pad choose   O back   (or tap)");
+    (void)bg;
+    return MENU_NONE;
+}
+
+static int dead_screen(void)
+{
+    int act = MENU_NONE;
+    ui_rect(0, 0, 960, 544, col4(0, 0, 0, 170));
+    text_draw(FONT_BIG, 480, 110, "YOU DIED", col4(255, 255, 255, 255), 1);
+    if (G.pl.death_msg[0]) text_draw_wrap(FONT_SMALL, 180, 180, 600, G.pl.death_msg, col4(220, 220, 220, 255), 3);
+    int tap = 0;
+    if (button(330, 360, 300, 46, G.set.difficulty == 2 ? "Quit to Menu" : "Load Game", g_sel == 0)) { g_sel = 0; tap = 1; }
+    if (button(330, 416, 300, 46, "Quit to Menu", g_sel == 1)) { g_sel = 1; tap = 1; }
+    if (nav(2) || tap) act = (g_sel == 0 && G.set.difficulty != 2) ? MENU_RETRY : MENU_QUIT_TO_TITLE;
+    hint("X select");
+    return act;
+}
+
+int menu_frame(float dt)
+{
+    int act = MENU_NONE;
+    g_time += dt;
+    ui_begin();
+    switch (g_screen) {
+    case SCREEN_TITLE: act = title_screen(); break;
+    case SCREEN_NEW: act = new_screen(); break;
+    case SCREEN_LOAD:
+        if (G.w && g_prev_screen == SCREEN_PAUSE && (G.in.pressed & BTN_CIRCLE)) { menu_open(SCREEN_PAUSE); break; }
+        act = load_screen();
+        break;
+    case SCREEN_OPTIONS: act = options_screen(G.w != NULL && g_prev_screen == SCREEN_PAUSE); break;
+    case SCREEN_PAUSE: act = pause_screen(); break;
+    case SCREEN_DEAD: act = dead_screen(); break;
+    case SCREEN_ACHV: act = achv_screen(); break;
+    }
+    ui_end();
+    return act;
+}

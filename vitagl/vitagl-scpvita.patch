@@ -1,0 +1,196 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index 08326ae..324af37 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -2456,6 +2456,14 @@ void glLinkProgram(GLuint progr) {
+ 			}
+ 		}
+ 
++		// (scpvita) A shader that did not compile fails the link (GL_LINK_STATUS 0) instead of crashing below
++		if (!p->vshader->prog || !p->fshader->prog) {
++			vgl_log("%s:%d: %s: %s shader failed to compile.\n", __FILE__, __LINE__, __func__, p->vshader->prog ? "fragment" : "vertex");
++			glsl_sema_mode = VGL_MODE_POSTPONED;
++			p->status = PROG_UNLINKED;
++			return;
++		}
++
+ 		// Setting progressive default attribute bindings
+ 		set_default_attrib_binding();
+ 
+diff --git a/source/gxm.c b/source/gxm.c
+index 622c30a..0734109 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -332,6 +332,12 @@ GLboolean start_shader_compiler(void) {
+ #endif
+ 	}
+ 
++#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
++	if (is_shark_online) {
++		shark_install_log_cb(shark_log_cb);
++		shark_set_warnings_level(SHARK_WARN_HIGH);
++	}
++#endif
+ 	return is_shark_online;
+ }
+ 
+@@ -356,13 +362,8 @@ void init_gxm(void) {
+ 	sceRazorGpuCaptureEnableSalvage("ux0:data/vitagl_gpucrash.sgx");
+ #endif
+ 
+-	// Initializing runtime shader compiler
+-	if (start_shader_compiler()) {
+-#if defined(HAVE_SHARK_LOG) || defined(LOG_ERRORS)
+-		shark_install_log_cb(shark_log_cb);
+-		shark_set_warnings_level(SHARK_WARN_HIGH);
+-#endif
+-	}
++	// (scpvita) The runtime shader compiler starts on the first glCompileShader (a game whose shaders all come
++	// prebuilt through glProgramBinary never loads libshacccg.suprx: its code and heap stay free)
+ 
+ #ifndef HAVE_SINGLE_THREADED_GC
+ 	// Initializing garbage collector
+diff --git a/source/shaders/glsl_translator_hdr.h b/source/shaders/glsl_translator_hdr.h
+index 2d57939..d8986f7 100644
+--- a/source/shaders/glsl_translator_hdr.h
++++ b/source/shaders/glsl_translator_hdr.h
+@@ -4,13 +4,9 @@
+ static const char *glsl_hdr =
+ R"(#define GL_ES 1
+ #define VITAGL
+-#define GLFixedToFloat(fx) (float(bit_cast<short2>(fx).y + (bit_cast<unsigned short2>(fx).x * (1.0f / 65536.0f))))
++#define GLFixedToFloat(fx) (fx)
+ inline float vglUnpack(float v) {
+-	int bits = bit_cast<int>(v);
+-	int exponent = (bits >> 23) & 0xFF;
+-	if ((exponent == 0) || (exponent == 255))
+-		return GLFixedToFloat(v);
+-	return v;
++	return v; // scpvita: no GL_FIXED attributes (bit_cast needs the SceShaccCgExt compiler patch)
+ }
+ inline float2 vglUnpack(float2 v) {
+ 	return float2(vglUnpack(v.x), vglUnpack(v.y));
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index 463a3dc..3f2d3c8 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -361,7 +361,7 @@ void gpu_alloc_cube_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format,
+ 
+ 		if (data) {
+ 			const int tex_size = w * h * bpp;
+-			void *mapped_data = gpu_alloc_mapped_temp(tex_size);
++			void *mapped_data = gpu_alloc_mapped_temp_tex(tex_size);
+ 			vgl_fast_memcpy(mapped_data, data, tex_size);
+ 			SceGxmTransferFormat dst_fmt = tex_format_to_transfer(format);
+ 			sceGxmTransferCopy(
+@@ -632,7 +632,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+-						void *mapped_src = gpu_alloc_mapped_temp(image_size);
++						void *mapped_src = gpu_alloc_mapped_temp_tex(image_size);
+ 						vgl_fast_memcpy(mapped_src, data, image_size);
+ #endif
+ 						sceGxmTransferCopy(w / 4, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+@@ -650,7 +650,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+-						void *mapped_src = gpu_alloc_mapped_temp(image_size);
++						void *mapped_src = gpu_alloc_mapped_temp_tex(image_size);
+ 						vgl_fast_memcpy(mapped_src, data, image_size);
+ #endif
+ 						sceGxmTransferCopy(w / 8, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+@@ -665,7 +665,7 @@ void gpu_alloc_compressed_cube_texture(uint32_t w, uint32_t h, SceGxmTextureForm
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+-						void *mapped_src = gpu_alloc_mapped_temp(image_size);
++						void *mapped_src = gpu_alloc_mapped_temp_tex(image_size);
+ 						vgl_fast_memcpy(mapped_src, data, image_size);
+ #endif
+ 						sceGxmTransferCopy(w / 4, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+@@ -733,6 +733,9 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 		if (mip_count >= mip_level)
+ 			texture_data = tex->data;
+ 		else {
++			// (scpvita) the earlier levels' sceGxmTransferCopy may still be queued: let them land before the mip
++			// chain moves (else the copy below misses them and they write into the freed block, a heap corruption)
++			sceGxmTransferFinish();
+ 			texture_data = vgl_realloc(tex->data, tex_size);
+ 			if (!texture_data) {
+ 				// Reallocation in the same mspace failed, try manually.
+@@ -776,7 +779,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+-						void *mapped_src = gpu_alloc_mapped_temp(image_size);
++						void *mapped_src = gpu_alloc_mapped_temp_tex(image_size);
+ 						vgl_fast_memcpy(mapped_src, data, image_size);
+ #endif
+ 						sceGxmTransferCopy(w / 4, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+@@ -794,7 +797,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+-						void *mapped_src = gpu_alloc_mapped_temp(image_size);
++						void *mapped_src = gpu_alloc_mapped_temp_tex(image_size);
+ 						vgl_fast_memcpy(mapped_src, data, image_size);
+ #endif
+ 						sceGxmTransferCopy(w / 8, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+@@ -809,7 +812,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+-						void *mapped_src = gpu_alloc_mapped_temp(image_size);
++						void *mapped_src = gpu_alloc_mapped_temp_tex(image_size);
+ 						vgl_fast_memcpy(mapped_src, data, image_size);
+ #endif
+ 						sceGxmTransferCopy(w / 4, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+@@ -885,7 +888,9 @@ void gpu_alloc_mipmaps(int level, texture *tex) {
+ 		// Calculating needed sceGxmTransfer format for the downscale process
+ 		SceGxmTransferFormat fmt = tex_format_to_transfer(format);
+ 
+-		// Reallocating texture with full mipchain size
++		// Reallocating texture with full mipchain size ((scpvita) after any queued transfer into the old block)
++		if (count <= 0)
++			sceGxmTransferFinish();
+ 		void *texture_data = count <= 0 ? vgl_realloc(tex->data, size) : tex->data;
+ 		if (count <= 0 && !texture_data) {
+ 			// Reallocation in the same mspace failed, try manually.
+diff --git a/source/utils/gpu_utils.h b/source/utils/gpu_utils.h
+index 8abf57b..49bd946 100644
+--- a/source/utils/gpu_utils.h
++++ b/source/utils/gpu_utils.h
+@@ -65,6 +65,13 @@ static inline __attribute__((always_inline)) void *gpu_alloc_mapped_temp(size_t
+ #endif
+ }
+ 
++// (scpvita patch) a temporary source for a texture transfer: 64-byte aligned (sceGxmTransferCopy read a misaligned
++// source wrong on the device)
++static inline __attribute__((always_inline)) void *gpu_alloc_mapped_temp_tex(size_t size) {
++	uint8_t *p = (uint8_t *)gpu_alloc_mapped_temp(size + 64);
++	return p ? (void *)(((uintptr_t)p + 63) & ~(uintptr_t)63) : NULL;
++}
++
+ // Alloc into sceGxm mapped memory a vertex USSE memblock
+ void *gpu_vertex_usse_alloc_mapped(size_t size, unsigned int *usse_offset);
+ 
+diff --git a/source/vgl.c b/source/vgl.c
+index 7d3f9b0..63f12af 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -162,8 +162,11 @@ static uint8_t *circular_data_pool_limit;
+ uint32_t circular_data_pool_size = CIRCULAR_POOL_SIZE_DEF;
+ uint8_t *vgl_reserve_data_pool(uint32_t size) {
+ #ifndef CIRCULAR_POOL_SPEEDHACK
+-	uint8_t *res = circular_data_pool_ptr[vgl_circular_idx];
+-	circular_data_pool_ptr[vgl_circular_idx] += size;
++	// (scpvita patch) every reservation 16-byte aligned: a source for sceGxmTransferCopy (texture uploads) at an
++	// 8-byte-aligned address came out corrupted on the device (GITS port), and odd-sized index / vertex data left the
++	// next reservation misaligned.
++	uint8_t *res = (uint8_t *)(((uintptr_t)circular_data_pool_ptr[vgl_circular_idx] + 15) & ~(uintptr_t)15);
++	circular_data_pool_ptr[vgl_circular_idx] = res + size;
+ 	if (circular_data_pool_ptr[vgl_circular_idx] > circular_data_pool_limit[vgl_circular_idx]) {
+ 		res = (uint8_t *)gpu_alloc_mapped_for_cpu(size);
+ #ifdef LOG_ERRORS

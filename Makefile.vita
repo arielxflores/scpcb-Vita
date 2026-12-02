@@ -1,0 +1,157 @@
+# SCP - Containment Breach for the PS Vita (docs/building.md)
+#
+#   make -f Makefile.vita BUILD=n VERSION=1.0    the release build: clang 21 with the profile (pgo/scp.profdata),
+#                                                link-time optimised together with vitaGL (tools/vglclang.sh lto first)
+#   make -f Makefile.vita TC=gcc BUILD=n         VitaSDK's gcc and the vitaGL installed in VitaSDK
+#
+# Machine-specific paths go in local.mk: LLVM (an LLVM 21 install), and VGL_LTO, VGL_CLANG, PROFRT when not the
+# defaults below.
+-include local.mk
+ifeq ($(VITASDK),)
+$(error VITASDK is not set)
+endif
+PREFIX = $(VITASDK)/bin/arm-vita-eabi
+BUILD ?= 0
+VERSION ?= test
+TITLE_ID = SCPV00001
+TITLE = SCP: CB
+
+# TC: the compiler of the game's code (clang or gcc). LTO=1: link-time optimisation (clang only). VGL: which vitaGL
+# is linked: lto (its bitcode, from tools/vglclang.sh lto, optimised with the game), clang (a libvitaGL.a compiled
+# by clang, tools/vglclang.sh use / gen), gcc (the one installed in VitaSDK).
+TC ?= clang
+LTO ?= $(if $(filter gcc,$(TC)),0,1)
+VGL ?= $(if $(filter gcc,$(TC)),gcc,$(if $(filter 1,$(LTO)),lto,clang))
+VGL_CLANG ?= build/vitagl-clang
+VGL_LTO ?= build/vitagl-lto
+PROFRT ?= build/libclang_rt.profile-vita.a
+
+ifeq ($(VGL),clang)
+ifeq ($(wildcard $(VGL_CLANG)/libvitaGL.a),)
+$(error $(VGL_CLANG)/libvitaGL.a is missing: run tools/vglclang.sh use first (or build with VGL=gcc))
+endif
+endif
+# VGL=lto: vitaGL's C files as bitcode; its C++ files (the GLSL preprocessor, the texture swizzler) stay native
+# objects, linked as they are (they call nothing of vitaGL's C)
+VGLDIRS = $(VGL_LTO)/source $(VGL_LTO)/source/utils $(VGL_LTO)/source/utils/preprocessor
+VGLBC = $(if $(filter lto,$(VGL)),$(patsubst %.c,%.o,$(sort $(wildcard $(addsuffix /*.c,$(VGLDIRS))))))
+VGLNAT = $(if $(filter lto,$(VGL)),$(patsubst %.cpp,%.o,$(sort $(wildcard $(addsuffix /*.cpp,$(VGLDIRS))))))
+ifeq ($(VGL),lto)
+ifeq ($(wildcard $(VGL_LTO)/source/vgl.o),)
+$(error vitaGL's bitcode ($(VGL_LTO)) is missing: run tools/vglclang.sh lto first)
+endif
+endif
+LIBS = $(if $(filter clang,$(VGL)),-L$(VGL_CLANG)) $(if $(filter lto,$(VGL)),,-lvitaGL) -lvitashark -lSceShaccCgExt \
+       -lmathneon -lSceShaccCg_stub -lSceGxm_stub -lSceDisplay_stub -lSceKernelDmacMgr_stub -lSceCtrl_stub \
+       -lSceTouch_stub -lScePower_stub -lSceAudio_stub -lSceRtc_stub -lSceAppMgr_stub -lSceAppUtil_stub \
+       -lSceCommonDialog_stub -lSceSysmodule_stub -lSceLibKernel_stub -lSceIofilemgr_stub -lstdc++ -lpthread -lm -lc
+SRC = $(filter-out src/plat_pc.c,$(wildcard src/*.c))
+DEFS = -DSCP_BUILD=$(BUILD) -DSCP_VERSION='"$(VERSION)"'
+WARN = -Wall -Wno-unused-parameter -Wno-missing-field-initializers
+LDFLAGS = -Wl,-q -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard
+LDCC = $(PREFIX)-gcc
+
+ifeq ($(TC),clang)
+ifeq ($(LLVM),)
+$(error LLVM is not set: an LLVM 21 install, in local.mk (or build with TC=gcc))
+endif
+# -fshort-enums: VitaSDK's gcc packs enums (Tag_ABI_enum_size small) and the system structures hold enums; clang for
+# this target would not. Linked by VitaSDK's gcc against the same libraries.
+CC = $(LLVM)/bin/clang
+CFLAGS = --target=armv7a-none-eabihf -mcpu=cortex-a9 -mfpu=neon -mthumb -mfloat-abi=hard -fno-pic -fshort-enums \
+         --sysroot=$(VITASDK)/arm-vita-eabi -D__vita__=1 -O2 -g -ffast-math -fno-strict-aliasing $(WARN) \
+         -Wno-unused-function -Isrc -Isrc/third_party $(DEFS)
+# PGO: use (the default while pgo/scp.profdata exists), gen (the instrumented build that records it:
+# tools/clang_pgo.sh), off
+PGO ?= $(if $(wildcard pgo/scp.profdata),use,off)
+ifeq ($(PGO),gen)
+BD = build/clang-pgogen
+PGOF = -fprofile-instr-generate -DSCP_PGO_GEN -DSCP_PGO_CLANG
+PGOL = $(PROFRT)
+VPKNAME = scp-vita-pgogen
+else
+BD = build/clang
+PGOF = $(if $(filter use,$(PGO)),-fprofile-instr-use=pgo/scp.profdata -Wno-profile-instr-out-of-date \
+         -Wno-profile-instr-unprofiled -Wno-backend-plugin)
+PGOL =
+VPKNAME = scp-vita-$(BUILD)
+endif
+else
+CC = $(PREFIX)-gcc
+CFLAGS = -O2 -g -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffast-math -fno-strict-aliasing $(WARN) -Isrc \
+         -Isrc/third_party $(DEFS)
+BD = build/gcc
+PGO = off
+PGOF =
+PGOL =
+VPKNAME = scp-vita-$(BUILD)
+endif
+CFLAGS += $(PGOF)
+
+# LTO=1: link-time optimisation done by hand, as GNU ld has no LLVM plugin here: the objects are LLVM bitcode,
+# llvm-link joins them (and vitaGL's) into one module, opt makes everything internal but the names the C library and
+# vita-elf-create look for and runs LLVM's LTO pipeline, llc makes one ARM object of it, which gcc links as before.
+LTOKEEP = main,_newlib_heap_size_user,sceUserMainThreadStackSize,__aeabi_f2h,__aeabi_h2f
+ifeq ($(TC)$(LTO),clang1)
+ifneq ($(PGO),gen)
+BD = build/clang-lto
+CFLAGS += -flto -DSCP_LTO
+LTOBJ = $(BD)/lto.o
+endif
+endif
+OBJ = $(patsubst src/%.c,$(BD)/%.o,$(SRC))
+PGODEP = $(if $(and $(filter clang,$(TC)),$(filter use,$(PGO))),pgo/scp.profdata)
+LINKOBJ = $(if $(LTOBJ),$(LTOBJ) $(VGLNAT),$(OBJ))
+
+all: $(VPKNAME).vpk
+
+$(BD)/%.o: src/%.c src/*.h $(PGODEP)
+	@mkdir -p $(BD)
+	$(CC) $(CFLAGS) -c $< -o $@
+$(BD)/stb_vorbis_impl.o: src/stb_vorbis_impl.c $(PGODEP)
+	@mkdir -p $(BD)
+	$(CC) $(CFLAGS) -w -c $< -o $@
+$(BD)/main.o: src/main.c src/*.h FORCE
+	@mkdir -p $(BD)
+	$(CC) $(CFLAGS) -c $< -o $@
+FORCE:
+
+$(BD)/lto.o: $(OBJ) $(VGLBC)
+	$(LLVM)/bin/llvm-link $(OBJ) $(VGLBC) -o $(BD)/all.bc
+	$(LLVM)/bin/opt -passes=internalize -internalize-public-api-list=$(LTOKEEP) $(BD)/all.bc -o $(BD)/int.bc
+	$(LLVM)/bin/opt -passes='lto<O2>' $(BD)/int.bc -o $(BD)/opt.bc
+	$(LLVM)/bin/llc -O2 -mcpu=cortex-a9 -float-abi=hard -relocation-model=static -filetype=obj $(BD)/opt.bc -o $@
+
+scp.elf: $(LINKOBJ)
+	$(LDCC) $(LDFLAGS) $(LINKOBJ) $(PGOL) $(LIBS) $(PGOL) -o $@
+
+# vita-elf-create appends the module's import data to the code segment; when the code happens to end within a few KB
+# of the next 64 KB boundary (where the data segment starts) there is no room ("segment 1 overlaps"), so the link is
+# redone with 8 KB of padding in the code segment, which moves the data segment up a boundary.
+scp.velf: scp.elf
+	@mkdir -p build
+	$(VITASDK)/bin/vita-elf-create $< $@ >/dev/null 2>build/elf-create.log || { \
+	  echo "vita-elf-create: no room after the code segment, relinking with padding"; \
+	  printf 'const char scp_elf_pad[8192] __attribute__((used)) = { 1 };\n' > build/pad.c; \
+	  $(PREFIX)-gcc -c build/pad.c -o build/pad.o && \
+	  $(LDCC) $(LDFLAGS) $(LINKOBJ) build/pad.o $(PGOL) $(LIBS) $(PGOL) -o $< && \
+	  $(VITASDK)/bin/vita-elf-create $< $@ >/dev/null; }
+
+eboot.bin: scp.velf
+	$(VITASDK)/bin/vita-make-fself -c -s $< $@
+
+param.sfo:
+	$(VITASDK)/bin/vita-mksfoex -s TITLE_ID=$(TITLE_ID) -d ATTRIBUTE2=12 "$(TITLE)" $@
+
+# shaders/*.bin: the shader bank (tools/bake_shaders.sh), shipped as app0:shaders/
+BANK = $(wildcard shaders/*.bin)
+$(VPKNAME).vpk: eboot.bin param.sfo $(BANK)
+	$(VITASDK)/bin/vita-pack-vpk -s param.sfo -b eboot.bin $(foreach f,$(BANK),-a $(f)=$(f)) \
+	  -a sce_sys/icon0.png=sce_sys/icon0.png \
+	  -a sce_sys/livearea/contents/bg.png=sce_sys/livearea/contents/bg.png \
+	  -a sce_sys/livearea/contents/startup.png=sce_sys/livearea/contents/startup.png \
+	  -a sce_sys/livearea/contents/template.xml=sce_sys/livearea/contents/template.xml \
+	  -a LICENSE=LICENSE $@
+
+clean:
+	rm -rf build scp.elf scp.velf eboot.bin param.sfo

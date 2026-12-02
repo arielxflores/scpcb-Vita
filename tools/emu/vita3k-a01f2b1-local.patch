@@ -1,0 +1,116 @@
+diff --git a/vita3k/cpu/src/cpu.cpp b/vita3k/cpu/src/cpu.cpp
+index 715c6543..c7b7c72d 100644
+--- a/vita3k/cpu/src/cpu.cpp
++++ b/vita3k/cpu/src/cpu.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ // Vita3K emulator project
+ // Copyright (C) 2026 Vita3K team
+ //
+@@ -209,3 +210,39 @@ void set_current_cpu_state(CPUState *state) {
+ CPUState *get_current_cpu_state() {
+     return current_cpu_state;
+ }
++
++// (Local test build: the guest's registers when the host faults on its behalf; called from mem.cpp.)
++extern "C" void v3k_log_guest_context(char *out, size_t size) {
++    CPUState *st = current_cpu_state;
++    if (!st) { snprintf(out, size, "(no guest thread)"); return; }
++    snprintf(out, size, "pc=%08X lr=%08X sp=%08X r0=%08X r1=%08X r2=%08X r3=%08X r4=%08X r5=%08X r6=%08X r7=%08X",
++        read_pc(*st), read_lr(*st), read_sp(*st), read_reg(*st, 0), read_reg(*st, 1), read_reg(*st, 2), read_reg(*st, 3),
++        read_reg(*st, 4), read_reg(*st, 5), read_reg(*st, 6), read_reg(*st, 7));
++}
++
++// (Local test build) the guest stack's words, for a backtrace by hand (gdb calls it)
++extern "C" void v3k_dump_guest_stack(int words) {
++    CPUState *st = current_cpu_state;
++    if (!st) { printf("STACK (no guest thread)\n"); return; }
++    uint32_t sp = read_sp(*st);
++    for (int i = 0; i < words; i++) {
++        uint32_t v = *reinterpret_cast<uint32_t *>(st->mem->memory.get() + sp + i * 4);
++        printf("STACK %08X: %08X\n", sp + i * 4, v);
++    }
++    fflush(stdout);
++}
++
++// (Local test build) a guest thread's registers and stack words from its CPUState (gdb: frame call_import, then
++// call v3k_dump_cpu(&cpu, 96))
++extern "C" void v3k_dump_cpu(CPUState *st, int words) {
++    printf("GUESTCPU pc=%08X lr=%08X sp=%08X r0=%08X r1=%08X r2=%08X r3=%08X r4=%08X r5=%08X r6=%08X r7=%08X r8=%08X r9=%08X r10=%08X r11=%08X r12=%08X\n",
++        read_pc(*st), read_lr(*st), read_sp(*st), read_reg(*st, 0), read_reg(*st, 1), read_reg(*st, 2), read_reg(*st, 3),
++        read_reg(*st, 4), read_reg(*st, 5), read_reg(*st, 6), read_reg(*st, 7), read_reg(*st, 8), read_reg(*st, 9),
++        read_reg(*st, 10), read_reg(*st, 11), read_reg(*st, 12));
++    uint32_t sp = read_sp(*st);
++    for (int i = 0; i < words; i++) {
++        uint32_t v = *reinterpret_cast<uint32_t *>(st->mem->memory.get() + sp + i * 4);
++        printf("STACK %08X: %08X\n", sp + i * 4, v);
++    }
++    fflush(stdout);
++}
+diff --git a/vita3k/io/src/state_functions.cpp b/vita3k/io/src/state_functions.cpp
+index c00f1499..1707bcf3 100644
+--- a/vita3k/io/src/state_functions.cpp
++++ b/vita3k/io/src/state_functions.cpp
+@@ -59,7 +59,10 @@ SceOff FileStats::write(const void *data, const SceSize size, const int count) c
+     if (!can_write_file())
+         return -1;
+ 
+-    return fwrite(data, size, count, get_file_pointer());
++    // (local test build) flushed: a guest's log must survive the emulator crashing
++    const SceOff r = fwrite(data, size, count, get_file_pointer());
++    fflush(get_file_pointer());
++    return r;
+ }
+ 
+ int FileStats::truncate(const SceSize size) const {
+diff --git a/vita3k/mem/src/mem.cpp b/vita3k/mem/src/mem.cpp
+index a423e143..af613ba6 100644
+--- a/vita3k/mem/src/mem.cpp
++++ b/vita3k/mem/src/mem.cpp
+@@ -34,8 +34,12 @@
+ #include <csignal>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <execinfo.h>
++#include <dlfcn.h>
+ #endif
+ 
++extern "C" void v3k_log_guest_context(char *out, size_t size);  // (cpu.cpp)
++
+ constexpr uint32_t STANDARD_PAGE_SIZE = KiB(4);
+ constexpr size_t TOTAL_MEM_SIZE = GiB(4);
+ constexpr bool LOG_PROTECT = false;
+@@ -302,7 +306,15 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
+     if (it == state.protect_tree.end()) {
+         // HACK: keep going
+         unprotect_inner(state, align_down(vaddr, state.host_page_size), state.host_page_size);
+-        LOG_CRITICAL("Unhandled write protected region was valid. Address=0x{:X}", vaddr);
++        {
++            char ctx[256];
++            v3k_log_guest_context(ctx, sizeof(ctx));
++            LOG_CRITICAL("Unhandled write protected region was valid. Address=0x{:X} guest {}", vaddr, ctx);
++#ifndef _WIN32
++            { void *bt[24]; int n = backtrace(bt, 24); Dl_info di;
++              for (int i = 0; i < n; i++) if (dladdr(bt[i], &di) && di.dli_fbase) fprintf(stderr, "  bt %d %s+0x%lx\n", i, di.dli_fname, (unsigned long)((char *)bt[i] - (char *)di.dli_fbase)); }
++#endif
++        }
+         return true;
+     }
+ 
+@@ -310,7 +322,15 @@ bool handle_access_violation(MemState &state, uint8_t *addr, bool write) noexcep
+     if (vaddr < it->first || vaddr >= it->first + info.size) {
+         // HACK: keep going
+         unprotect_inner(state, align_down(vaddr, state.host_page_size), state.host_page_size);
+-        LOG_CRITICAL("Unhandled write protected region was valid. Address=0x{:X}", vaddr);
++        {
++            char ctx[256];
++            v3k_log_guest_context(ctx, sizeof(ctx));
++            LOG_CRITICAL("Unhandled write protected region was valid. Address=0x{:X} guest {}", vaddr, ctx);
++#ifndef _WIN32
++            { void *bt[24]; int n = backtrace(bt, 24); Dl_info di;
++              for (int i = 0; i < n; i++) if (dladdr(bt[i], &di) && di.dli_fbase) fprintf(stderr, "  bt %d %s+0x%lx\n", i, di.dli_fname, (unsigned long)((char *)bt[i] - (char *)di.dli_fbase)); }
++#endif
++        }
+         return true;
+     }
+ 

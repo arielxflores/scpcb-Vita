@@ -1,0 +1,15 @@
+# build output
+build/
+build_*/
+*.o
+*.elf
+*.velf
+*.vpk
+eboot.bin
+param.sfo
+scp
+roomshot
+npcview
+# machine-specific paths (docs/building.md)
+local.mk
+tools/local.env

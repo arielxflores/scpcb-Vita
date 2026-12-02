@@ -1,0 +1,19 @@
+# PC build (development + container tests)
+CC = gcc
+CFLAGS = -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Isrc -Isrc/third_party $(shell sdl2-config --cflags)
+LIBS = $(shell sdl2-config --libs) -lGL -lm -lpthread
+SRC = $(filter-out src/plat_vita.c,$(wildcard src/*.c))
+OBJ = $(patsubst src/%.c,build_pc/%.o,$(SRC))
+all: scp
+build_pc/%.o: src/%.c src/*.h
+	@mkdir -p build_pc
+	$(CC) $(CFLAGS) -c $< -o $@
+build_pc/stb_vorbis_impl.o: src/stb_vorbis_impl.c
+	@mkdir -p build_pc
+	$(CC) -O2 -Isrc/third_party -w -c $< -o $@
+scp: $(OBJ)
+	$(CC) -o $@ $(OBJ) $(LIBS)
+roomshot: $(filter-out build_pc/main.o,$(OBJ)) test/roomshot.c
+	$(CC) $(CFLAGS) -o $@ test/roomshot.c $(filter-out build_pc/main.o,$(OBJ)) $(LIBS)
+npcview: $(filter-out build_pc/main.o,$(OBJ)) test/npcview.c
+	$(CC) $(CFLAGS) -o $@ test/npcview.c $(filter-out build_pc/main.o,$(OBJ)) $(LIBS)
